@@ -198,6 +198,11 @@ void BaseProtocol::decompress(Packet* pack) const {
 	if ((uint8)opcode == 0x00) //put offset for standalone or soe_opcoded pkt
 		offset = 2;
 
+	// opcode (offset bytes) + compressed data + compression flag (1) + crc (2). Without at least one data
+	// byte, avail_in below goes negative and wraps: zlib then reads past the end of the packet.
+	if (nLength - offset - 3 < 1)
+		return;
+
 	z_stream packet{};
 	packet.zalloc = Z_NULL;
 	packet.zfree = Z_NULL;
