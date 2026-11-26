@@ -306,7 +306,15 @@ namespace sys {
 
 		inline void parseUnicode(UnicodeString& str) {
 			uint32 len = readInt();
-			uint32 totalLen = len * UnicodeString::UnicodeCharSize::value;
+			// 64-bit before the cap: in uint32, len * 2 wraps (len 0x80000001 -> 2), passes the cap, and append() then
+			// copies len characters from a buffer that holds 2 bytes.
+			uint64 totalLen64 = (uint64)len * UnicodeString::UnicodeCharSize::value;
+
+			if (totalLen64 > MAX_UNICODE_LENGTH) {
+				throw StreamIndexOutOfBoundsException(this, MAX_UNICODE_LENGTH);
+			}
+
+			uint32 totalLen = (uint32)totalLen64;
 
 			if (totalLen > MAX_UNICODE_LENGTH) {
 				throw StreamIndexOutOfBoundsException(this, MAX_UNICODE_LENGTH);
@@ -327,7 +335,13 @@ namespace sys {
 
 		inline void parseUnicode(int offs, UnicodeString& str) {
 			uint32 len = readInt(offs);
-			uint32 totalLen = len * UnicodeString::UnicodeCharSize::value;
+			uint64 totalLen64 = (uint64)len * UnicodeString::UnicodeCharSize::value; // see parseUnicode(UnicodeString&)
+
+			if (totalLen64 > MAX_UNICODE_LENGTH) {
+				throw StreamIndexOutOfBoundsException(this, MAX_UNICODE_LENGTH);
+			}
+
+			uint32 totalLen = (uint32)totalLen64;
 
 			if (totalLen > MAX_UNICODE_LENGTH) {
 				throw StreamIndexOutOfBoundsException(this, MAX_UNICODE_LENGTH);

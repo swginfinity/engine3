@@ -88,11 +88,17 @@ void Stream::extendSize(int len, bool copyContent) {
 }
 
 void Stream::setOffset(int offs) {
-	if ((offset = elementData + offs) > end)
+	// Lower bound too: a negative offs (a wire length read as int) put the cursor before the buffer.
+	if (offs < 0 || (offset = elementData + offs) > end)
 		throw StreamIndexOutOfBoundsException(this, offs);
 }
 
 void Stream::shiftOffset(int offs) {
+	// Lower bound too: a negative offs (a wire length read as int) moved the cursor before the buffer and every
+	// "bounds-checked" reader after it read out of range. Checked before the move so the cursor is left as it was.
+	if (offs < 0 && -(int64)offs > (int64)(offset - elementData))
+		throw StreamIndexOutOfBoundsException(this, (int)(offset - elementData) + offs);
+
 	if ((offset += offs) > end)
 		throw StreamIndexOutOfBoundsException(this, offset - elementData);
 }

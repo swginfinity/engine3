@@ -326,7 +326,13 @@ bool UnicodeString::parseFromBinaryStream(ObjectInputStream* stream) {
 	uint32 len = stream->readInt();
 	auto buffer = stream->getBuffer() + stream->getOffset();
 
-	stream->shiftOffset(len * UnicodeCharSize::value);
+	// 64-bit: in uint32, len * 2 wraps (len 0x80000001 -> 2), shiftOffset passes, and copy() then reads len characters.
+	uint64 byteLen = (uint64)len * UnicodeCharSize::value;
+
+	if (byteLen > (uint64)(stream->size() - stream->getOffset()))
+		throw StreamIndexOutOfBoundsException(stream, stream->getOffset());
+
+	stream->shiftOffset((int)byteLen);
 
 	if (uString) {
 		delete [] uString;
