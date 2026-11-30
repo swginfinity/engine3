@@ -15,7 +15,28 @@
 
 #include "AABBTree.h"
 
-#include <cmath>
+#include <cfloat>
+#include <limits>
+
+namespace {
+	// One slab bound of the ray/box test: (bound - origin) * invDirection. Infinity (2026-11-30, found by AgentWicked's
+	// route-map loader): on an axis the ray does not move along, invDirection is +/-inf (Ray.h), so an origin EXACTLY on a box
+	// bound gave 0 * inf = NaN, and on the x axis that NaN reached tmin/tmax and turned the box into a miss (a floor point
+	// exactly on a triangle vertex x found no floor). That case is "inside" now: near -> -inf, far -> +inf, which is what an
+	// origin strictly inside already produced. Every other input, NaN and inf included, gives the same bits as before.
+	// No std::isinf: platform.h defines an isinf macro on Windows.
+	// Only the x products need it: they seed tmin/tmax, while y and z values are only compared, and a NaN or an infinity
+	// there fails every compare alike (old-vs-new harness, 40M cases incl. NaN/inf/-0: hk-artifacts/engine3-aabb-nan/v2/).
+	// The NaN test first keeps the common path to one extra compare.
+	inline float slabBound(float delta, float invDirection, bool nearSide) {
+		const float product = delta * invDirection;
+
+		if (product != product && delta == 0.f && (invDirection > FLT_MAX || invDirection < -FLT_MAX))
+			return nearSide ? -std::numeric_limits<float>::infinity() : std::numeric_limits<float>::infinity();
+
+		return product;
+	}
+}
 
 using namespace sys::lang;
 
@@ -100,51 +121,46 @@ void AABB::encompass(const AABB& encbox) {
 }
 
 bool AABB::intersects(const Ray &r, float t0, float t1) const {
-	// Slab test. Infinity (2026-11-30, found by AgentWicked's route-map loader): a ray that does not move along an axis has
-	// invDirection = +/-inf on it (Ray.h), so a ray origin exactly ON a box bound gave (bound - origin) * inf = 0 * inf = NaN,
-	// every compare against NaN is false, and the ray missed a box it starts on (e.g. a floor point exactly on a triangle's
-	// vertex x). Such an axis now constrains nothing while the origin is within [min, max] (inclusive) and misses otherwise,
-	// which is what the inf arithmetic already did everywhere except that exact boundary. Finite axes are unchanged.
-	auto axisOf = [](const Vector3& v, int axis) -> float {
-		return axis == 0 ? v.getX() : (axis == 1 ? v.getY() : v.getZ());
-	};
+	/*StringBuffer msg;
+	msg << "checking ray intersect against mBounds box:";
+	msg << "mbounds[0] x:" << mBounds[0][0] << " y:" << mBounds[0][1] << " z:" << mBounds[0][2] << endl;
+	msg << "mbounds[1] x:" << mBounds[1][0] << " y:" << mBounds[1][1] << " z:" << mBounds[1][2];
 
-	float tmin = 0.f, tmax = 0.f;
-	bool bounded = false;
+	Logger::console.info(msg.toString(), true);*/
 
-	for (int axis = 0; axis < 3; ++axis) {
-		const float origin = axisOf(r.origin, axis);
-		const float inv = axisOf(r.invDirection, axis);
+	float tmin, tmax, tymin, tymax, tzmin, tzmax;
 
-		if (std::isinf(inv)) {
-			if (origin < axisOf(mBounds[0], axis) || origin > axisOf(mBounds[1], axis))
-				return false;
+	tmin = slabBound(mBounds[r.sign[0]].getX() - r.origin.getX(), r.invDirection.getX(), true);
+	tymax = (mBounds[1 - r.sign[1]].getY() - r.origin.getY()) * r.invDirection.getY();
 
-			continue;
-		}
-
-		const float nearT = (axisOf(mBounds[r.sign[axis]], axis) - origin) * inv;
-		const float farT = (axisOf(mBounds[1 - r.sign[axis]], axis) - origin) * inv;
-
-		if (!bounded) {
-			tmin = nearT;
-			tmax = farT;
-			bounded = true;
-			continue;
-		}
-
-		if (tmin > farT || nearT > tmax)
-			return false;
-
-		if (nearT > tmin)
-			tmin = nearT;
-
-		if (farT < tmax)
-			tmax = farT;
+	if (tmin > tymax) {
+		return false;
 	}
 
-	if (!bounded) // a zero-length direction with the origin inside the box: the old arithmetic gave tmin -inf, tmax +inf => hit
-		return true;
+	tymin = (mBounds[r.sign[1]].getY() - r.origin.getY()) * r.invDirection.getY();
+	tmax = slabBound(mBounds[1 - r.sign[0]].getX() - r.origin.getX(), r.invDirection.getX(), false);
+
+	if (tymin > tmax) {
+		return false;
+	}
+
+	if (tymin > tmin)
+		tmin = tymin;
+
+	if (tymax < tmax)
+		tmax = tymax;
+
+	tzmin = (mBounds[r.sign[2]].getZ() - r.origin.getZ()) * r.invDirection.getZ();
+	tzmax = (mBounds[1 - r.sign[2]].getZ() - r.origin.getZ()) * r.invDirection.getZ();
+
+	if ( (tmin > tzmax) || (tzmin > tmax) )
+		return false;
+
+	if (tzmin > tmin)
+		tmin = tzmin;
+
+	if (tzmax < tmax)
+		tmax = tzmax;
 
 	return ( (tmin < t1) && (tmax > t0) );
 }
