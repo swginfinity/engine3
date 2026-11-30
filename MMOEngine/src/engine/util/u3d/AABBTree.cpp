@@ -15,26 +15,30 @@
 
 #include "AABBTree.h"
 
-#include <cfloat>
+#include <cstdint>
+#include <cstring>
 #include <limits>
 
 namespace {
-	// One slab bound of the ray/box test: (bound - origin) * invDirection. Infinity (2026-11-30, found by AgentWicked's
+	// One x slab bound of the ray/box test: (bound - origin) * invDirection. Infinity (2026-11-30, found by AgentWicked's
 	// route-map loader): on an axis the ray does not move along, invDirection is +/-inf (Ray.h), so an origin EXACTLY on a box
-	// bound gave 0 * inf = NaN, and on the x axis that NaN reached tmin/tmax and turned the box into a miss (a floor point
-	// exactly on a triangle vertex x found no floor). That case is "inside" now: near -> -inf, far -> +inf, which is what an
-	// origin strictly inside already produced. Every other input, NaN and inf included, gives the same bits as before.
-	// No std::isinf: platform.h defines an isinf macro on Windows.
-	// Only the x products need it: they seed tmin/tmax, while y and z values are only compared, and a NaN or an infinity
-	// there fails every compare alike (old-vs-new harness, 40M cases incl. NaN/inf/-0: hk-artifacts/engine3-aabb-nan/v2/).
-	// The NaN test first keeps the common path to one extra compare.
+	// bound gave 0 * inf = NaN; on the x axis that NaN seeds tmin/tmax, every later write to them is guarded by a compare
+	// against it (false), and the final window test fails => the box was missed (a floor point exactly on a triangle vertex
+	// x found no floor). That case is "inside" now: near -> -inf, far -> +inf, what an origin strictly inside already gave.
+	// Every other input gives the same product as before.
+	// The test reads the bit patterns (delta is +/-0, invDirection is +/-inf), not float compares: -ffast-math / /fp:fast
+	// would delete a NaN or infinity compare and silently turn this fix off. No std::isinf: platform.h macros it on Windows.
+	// y and z are left as plain products on purpose: their 0 * inf NaN behaves exactly like the substituted infinity in every
+	// compare it reaches (tymin/tzmin like -inf, tymax/tzmax like +inf), so substituting there changes no result.
 	inline float slabBound(float delta, float invDirection, bool nearSide) {
-		const float product = delta * invDirection;
+		uint32_t deltaBits, invBits;
+		memcpy(&deltaBits, &delta, sizeof(deltaBits));
+		memcpy(&invBits, &invDirection, sizeof(invBits));
 
-		if (product != product && delta == 0.f && (invDirection > FLT_MAX || invDirection < -FLT_MAX))
+		if ((deltaBits & 0x7FFFFFFFu) == 0u && (invBits & 0x7FFFFFFFu) == 0x7F800000u)
 			return nearSide ? -std::numeric_limits<float>::infinity() : std::numeric_limits<float>::infinity();
 
-		return product;
+		return delta * invDirection;
 	}
 }
 
