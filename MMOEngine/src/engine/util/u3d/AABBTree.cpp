@@ -15,6 +15,8 @@
 
 #include "AABBTree.h"
 
+#include <cmath>
+
 using namespace sys::lang;
 
 AABBTree::AABBTree(const ArrayList<Triangle*>& trilist, int depth, const AABBTreeHeuristic& heurdata, bool triangleOwner) : AABBNode(trilist, depth, heurdata), trianglesOwner(triangleOwner) {
@@ -98,46 +100,51 @@ void AABB::encompass(const AABB& encbox) {
 }
 
 bool AABB::intersects(const Ray &r, float t0, float t1) const {
-	/*StringBuffer msg;
-	msg << "checking ray intersect against mBounds box:";
-	msg << "mbounds[0] x:" << mBounds[0][0] << " y:" << mBounds[0][1] << " z:" << mBounds[0][2] << endl;
-	msg << "mbounds[1] x:" << mBounds[1][0] << " y:" << mBounds[1][1] << " z:" << mBounds[1][2];
+	// Slab test. Infinity (2026-11-30, found by AgentWicked's route-map loader): a ray that does not move along an axis has
+	// invDirection = +/-inf on it (Ray.h), so a ray origin exactly ON a box bound gave (bound - origin) * inf = 0 * inf = NaN,
+	// every compare against NaN is false, and the ray missed a box it starts on (e.g. a floor point exactly on a triangle's
+	// vertex x). Such an axis now constrains nothing while the origin is within [min, max] (inclusive) and misses otherwise,
+	// which is what the inf arithmetic already did everywhere except that exact boundary. Finite axes are unchanged.
+	auto axisOf = [](const Vector3& v, int axis) -> float {
+		return axis == 0 ? v.getX() : (axis == 1 ? v.getY() : v.getZ());
+	};
 
-	Logger::console.info(msg.toString(), true);*/
+	float tmin = 0.f, tmax = 0.f;
+	bool bounded = false;
 
-	float tmin, tmax, tymin, tymax, tzmin, tzmax;
+	for (int axis = 0; axis < 3; ++axis) {
+		const float origin = axisOf(r.origin, axis);
+		const float inv = axisOf(r.invDirection, axis);
 
-	tmin = (mBounds[r.sign[0]].getX() - r.origin.getX()) * r.invDirection.getX();
-	tymax = (mBounds[1 - r.sign[1]].getY() - r.origin.getY()) * r.invDirection.getY();
+		if (std::isinf(inv)) {
+			if (origin < axisOf(mBounds[0], axis) || origin > axisOf(mBounds[1], axis))
+				return false;
 
-	if (tmin > tymax) {
-		return false;
+			continue;
+		}
+
+		const float nearT = (axisOf(mBounds[r.sign[axis]], axis) - origin) * inv;
+		const float farT = (axisOf(mBounds[1 - r.sign[axis]], axis) - origin) * inv;
+
+		if (!bounded) {
+			tmin = nearT;
+			tmax = farT;
+			bounded = true;
+			continue;
+		}
+
+		if (tmin > farT || nearT > tmax)
+			return false;
+
+		if (nearT > tmin)
+			tmin = nearT;
+
+		if (farT < tmax)
+			tmax = farT;
 	}
 
-	tymin = (mBounds[r.sign[1]].getY() - r.origin.getY()) * r.invDirection.getY();
-	tmax = (mBounds[1 - r.sign[0]].getX() - r.origin.getX()) * r.invDirection.getX();
-
-	if (tymin > tmax) {
-		return false;
-	}
-
-	if (tymin > tmin)
-		tmin = tymin;
-
-	if (tymax < tmax)
-		tmax = tymax;
-
-	tzmin = (mBounds[r.sign[2]].getZ() - r.origin.getZ()) * r.invDirection.getZ();
-	tzmax = (mBounds[1 - r.sign[2]].getZ() - r.origin.getZ()) * r.invDirection.getZ();
-
-	if ( (tmin > tzmax) || (tzmin > tmax) )
-		return false;
-
-	if (tzmin > tmin)
-		tmin = tzmin;
-
-	if (tzmax < tmax)
-		tmax = tzmax;
+	if (!bounded) // a zero-length direction with the origin inside the box: the old arithmetic gave tmin -inf, tmax +inf => hit
+		return true;
 
 	return ( (tmin < t1) && (tmax > t0) );
 }
