@@ -1399,7 +1399,11 @@ void BaseClient::acknowledgeServerPackets(uint16 seq) {
 			debug() << "ACKNOWLEDGED SEND(" << seq << ") [real = " << realseq << ", ackedseq = " << acknowledgedServerSequence << "]";
 		#endif
 
-		if (realseq < acknowledgedServerSequence) {
+		// GH #2622 closer (Gemini Neon): an ack that unwraps below zero names no packet we sent (e.g. 0xFFFF
+		// before the first real ack, while serverSequence < 0x10000). With acknowledgedServerSequence == -1 the
+		// test below did not reject it, and flushSendBuffer(-1) emptied the whole unacked buffer while the ack
+		// stayed -1. Ignore it.
+		if (realseq < 0 || realseq < acknowledgedServerSequence) {
 		        unlock();
 		        return;
 		}
