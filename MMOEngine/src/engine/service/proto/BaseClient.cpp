@@ -1402,7 +1402,8 @@ void BaseClient::acknowledgeServerPackets(uint16 seq) {
 		// GH #2622 closer (Gemini Neon): an ack that unwraps below zero names no packet we sent (e.g. 0xFFFF
 		// before the first real ack, while serverSequence < 0x10000). With acknowledgedServerSequence == -1 the
 		// test below did not reject it, and flushSendBuffer(-1) emptied the whole unacked buffer while the ack
-		// stayed -1. Ignore it.
+		// stayed -1. Ignore it. (A legitimate ack cannot unwrap below zero until a connection has sent 2^31
+		// reliable packets, where the int32 unwrap itself breaks; that limit is pre-existing.)
 		if (realseq < 0 || realseq < acknowledgedServerSequence) {
 		        unlock();
 		        return;
