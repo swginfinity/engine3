@@ -1192,7 +1192,11 @@ void BaseClient::checkupServerPackets() {
 				<< "]";
 		#endif
 
-		if (seq > (uint32) acknowledgedServerSequence) {
+		// GH #2622: acknowledgedServerSequence starts at -1 (nothing acked). Cast to uint32 that is 0xFFFFFFFF, so
+		// "seq > ack" was never true before the client's first ack and a lost first reliable packet was never
+		// resent (the OutOfOrder resend path, resendPackets(int), is disabled). A negative ack means every
+		// buffered packet is still unacknowledged.
+		if (acknowledgedServerSequence < 0 || seq > (uint32) acknowledgedServerSequence) {
 			resendPackets();
 
 			checkupEvent->increaseCheckupTime(250);
