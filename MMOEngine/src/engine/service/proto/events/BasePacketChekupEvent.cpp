@@ -24,6 +24,13 @@ BasePacketChekupEvent::BasePacketChekupEvent(BaseClient* cl, uint32 time, uint32
 void BasePacketChekupEvent::run() {
 	Reference<BaseClient*> client = this->client.get();
 
+	// The packet is read inside checkupServerPackets, under the client lock. Passing the raw member here let a
+	// concurrent update() (acknowledgeServerPackets on another thread) drop the last reference to it between this
+	// read and the lock, so checkupServerPackets dereferenced a freed packet.
 	if (client != nullptr)
-		client->checkupServerPackets(packet);
+		client->checkupServerPackets();
+}
+
+Reference<BasePacket*> BasePacketChekupEvent::getPacket() {
+	return packet;
 }

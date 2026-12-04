@@ -147,7 +147,7 @@ namespace engine {
 
 		bool validatePacket(Packet* pack);
 
-		void checkupServerPackets(BasePacket* pack);
+		void checkupServerPackets();
 
 		void resendPackets(int seq);
 		void resendPackets();

@@ -39,6 +39,11 @@ namespace engine {
 
 		void run();
 
+		// The packet the next checkup is for. Read it under the client lock: update() only runs under that lock
+		// (BaseClient sendReliablePackets, checkupServerPackets, acknowledgeServerPackets), so the read is serialized
+		// with the write.
+		Reference<BasePacket*> getPacket();
+
 		// setters and getters
 		inline void update(BasePacket* pack) {
 			packet = pack;
