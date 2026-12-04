@@ -1167,11 +1167,20 @@ BasePacket* BaseClient::receiveFragmentedPacket(uint32 seq, Packet* pack) {
 	return packet;
 }
 
-void BaseClient::checkupServerPackets(BasePacket* pack) {
+void BaseClient::checkupServerPackets() {
 	lock();
 
 	try {
 		if (!isAvailable() || checkupEvent->isScheduled() || sequenceBuffer.size() == 0) {
+			unlock();
+			return;
+		}
+
+		// Taken under the lock and held for the whole check: the event's packet is replaced (and its old one can be
+		// freed) by update(), which also runs under this lock.
+		Reference<BasePacket*> pack = checkupEvent->getPacket();
+
+		if (pack == nullptr) {
 			unlock();
 			return;
 		}
