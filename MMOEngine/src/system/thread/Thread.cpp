@@ -20,6 +20,8 @@
 #include <process.h>
 #endif
 
+#include "Lockable.h"
+
 #include "engine/core/Core.h"
 
 namespace ThreadNs {
@@ -54,6 +56,10 @@ void* Thread::executeThread(void* th) {
 		threadInitializer->onThreadStart(impl);
 
 	impl->run();
+
+	// held-lock stack slot: released here, not through the ThreadInitializer (ServerCore's
+	// ThreadHook owns that single slot), and before onThreadEnd / delete impl
+	Lockable::releaseHeldThreadSlot();
 
 	if (threadInitializer)
 		threadInitializer->onThreadEnd(impl);

@@ -265,4 +265,8 @@ void ManagedObjectImplementation::setPersistent(int level) {
 void ManagedObjectImplementation::initializeTransientMembers() {
 	lastSaveTime = 0;
 	lastCRCSave = 0;
+
+	// held-lock stack phase flip (JTL Phase 1): one atomic load when no hook is set
+	if (auto hook = Lockable::getInitTransientHook())
+		hook(this);
 }
