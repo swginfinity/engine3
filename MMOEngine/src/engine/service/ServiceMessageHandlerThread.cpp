@@ -55,5 +55,5 @@ void ServiceMessageHandlerThread::removeConnections() {
 		client->release();
 	}
 
-	clients->removeAll();
+	clients->removeAllClients();
 }

@@ -24,6 +24,12 @@ namespace engine {
 
 		virtual ServiceClient* createConnection(Socket* sock, SocketAddress& addr) = 0;
 
+		// Asked before createConnection for a datagram from an unknown address. Returning false drops the datagram
+		// without building a connection object. The default accepts everything (the old behaviour).
+		virtual bool isConnectionRequest(Packet* message) {
+			return true;
+		}
+
 		virtual bool deleteConnection(ServiceClient* client) {
 			return false;
 		}

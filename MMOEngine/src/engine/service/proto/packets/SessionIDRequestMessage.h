@@ -29,6 +29,11 @@ namespace engine {
 		static uint32 parse(Packet* pack) {
 			return pack->parseInt(6);
 		}
+
+		// True if the packet is a session request (bytes 00 01, long enough for parse()). Does not move the offset.
+		static bool isSessionRequest(Packet* pack) {
+			return pack->size() >= 10 && pack->parseByte(0) == 0x00 && pack->parseByte(1) == 0x01;
+		}
 	};
 
     } // namespace proto

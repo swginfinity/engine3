@@ -25,7 +25,16 @@ DatagramServiceThread::~DatagramServiceThread() {
 void DatagramServiceThread::start(int p, int mconn) {
 	port = p;
 
-	clients = new ServiceClientMap(mconn);
+	const static int vars = Core::initializeProperties("DatagramService");
+
+	// New connections from one source IP, per service (0 = unlimited). Existing connections are never affected.
+	int maxPerIP = Core::getIntProperty("DatagramService.maxConnectionsPerIP", 64);
+
+	// The global mconn cap is NOT enforced: a spoofed flood could fill it and lock out every new login. This only
+	// turns on count-only logging of the connection count against it.
+	logConnectionCount = Core::getIntProperty("DatagramService.enforceGlobalCap", 0) != 0;
+
+	clients = new ServiceClientMap(mconn, maxPerIP);
 
 	if (serviceHandler == nullptr)
 		throw ServiceException("no service handler assigned");
@@ -165,6 +174,32 @@ void DatagramServiceThread::receiveMessage(Packet* packet, SocketAddress& addr) 
 		client = clients->get(netid);
 
 		if (client == nullptr)	{
+			// Only a real first packet (a session request) may build a connection object. Anything else from an
+			// unknown address is dropped silently, and nothing is sent back.
+			if (!serviceHandler->isConnectionRequest(packet))
+				return;
+
+			if (logConnectionCount && lastConnectionCountLog.miliDifference(Time::MONOTONIC_TIME) >= 10000) {
+				lastConnectionCountLog.updateToCurrentTime(Time::MONOTONIC_TIME);
+
+				info(true) << "connections: " << clients->size() << " of " << clients->getMaxConnections()
+					<< " (global cap not enforced, count only)";
+			}
+
+			// Checked before createConnection: the handlers register the new client in their own lists there.
+			if (!clients->hasCapacityFor(addr.getIPID())) {
+				++refusedConnections;
+
+				if (lastRefusalWarning.miliDifference(Time::MONOTONIC_TIME) >= 10000) {
+					lastRefusalWarning.updateToCurrentTime(Time::MONOTONIC_TIME);
+
+					warning() << "refused new connection from " << addr.getIPAddress()
+						<< ": per-IP connection limit reached (" << refusedConnections << " refused so far)";
+				}
+
+				return;
+			}
+
 			if ((client = serviceHandler->createConnection(socket, addr)) == nullptr)
 				return;
 

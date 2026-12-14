@@ -12,6 +12,14 @@ namespace engine {
   namespace service {
 
 	class DatagramServiceThread : public ServiceMessageHandlerThread {
+		// Refused new connections (per-IP limit), warned about at most once per 10 s. Guarded by this service's lock.
+		uint32 refusedConnections = 0;
+		Time lastRefusalWarning = Time((uint32) 0);
+
+		// DatagramService.enforceGlobalCap: count-only logging of the connection count, at most once per 10 s.
+		bool logConnectionCount = false;
+		Time lastConnectionCountLog = Time((uint32) 0);
+
 	public:
 		DatagramServiceThread();
 		DatagramServiceThread(const String& s);
