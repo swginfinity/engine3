@@ -229,6 +229,16 @@ BaseClient::~BaseClient() {
 
 	receiveBuffer.removeAll();
 
+	// Defence in depth: close() normally frees the accumulator.
+	if (fragmentedPacket != nullptr) {
+		if (fragmentedPacket->getReferenceCount())
+			fragmentedPacket->release();
+		else
+			delete fragmentedPacket;
+
+		fragmentedPacket = nullptr;
+	}
+
 	if (!keepSocket)
 		ServiceClient::close();
 
@@ -1092,6 +1102,15 @@ BasePacket* BaseClient::receiveFragmentedPacket(uint32 seq, Packet* pack) {
 	//Logger::console.info("recieveFragmentedPacket " + pack->toStringData(), true);
 
 	BasePacket* packet = nullptr;
+
+	// close() frees fragmentedPacket and resets lastFragmentedSeq under this lock (disconnect -> close), and this
+	// runs on the receive thread with no lock held. The completed packet is detached under the lock, so the caller
+	// dispatches it after the lock is released.
+	Locker locker(this);
+
+	// Closed under us: never create an accumulator that nothing would free.
+	if (disconnected)
+		return nullptr;
 
 	// Boundary detection #1: no in-flight accumulator, but a watermark from a
 	// prior poisoned message is still set. A contiguous-seq fragment is a
