@@ -115,11 +115,50 @@ DOBObjectManager::DOBObjectManager() : Logger("ObjectManager") {
 	CommitMasterTransactionThread::instance()->start();
 }
 
-void DOBObjectManager::createBackup(int flags) {
-	if (DistributedObjectBroker::instance()->isRootBroker())
-		ObjectBrokerDirector::instance()->createBackup(flags);
-	else
+void DOBObjectManager::createBackup(int flags, bool waitIfBusy) {
+	if (!DistributedObjectBroker::instance()->isRootBroker()) {
 		warning("remote backup creation not implemented yet");
+		return;
+	}
+
+	// Only one save may be on its way into the director at a time, and this guard must be
+	// taken BEFORE the director lock and before any worker is paused. A task worker running
+	// the periodic save holds its own blockMutex for the whole task; if it blocked on the
+	// director mutex while another save (e.g. the console save) held the director and was
+	// pausing workers, that save would wait on the worker's blockMutex forever and the whole
+	// server would hang. A refused caller returns at once, so a refused worker releases its
+	// blockMutex and the running save's barrier completes. A task worker therefore never waits.
+	// No reschedule on refusal: the save holding the guard always reschedules the periodic
+	// task itself, and an extra schedule() here could throw on the commit thread.
+	Thread* thread = Thread::getCurrentThread();
+
+	if (waitIfBusy && thread != nullptr && thread->asTaskWorkerThread() != nullptr)
+		waitIfBusy = false;
+
+	while (!saveRequestInProgress.compareAndSet(false, true)) {
+		if (!waitIfBusy) {
+			error() << "createBackup: another save is starting on another thread; request refused";
+			return;
+		}
+
+		Thread::sleep(100);
+	}
+
+	// A waiting caller (the shutdown save) also lets the previous save's commit finish, so its
+	// own save is not refused as "already updating". Nothing new can start while we hold the guard.
+	if (waitIfBusy) {
+		while (objectUpdateInProgress)
+			Thread::sleep(100);
+	}
+
+	try {
+		ObjectBrokerDirector::instance()->createBackup(flags);
+	} catch (...) {
+		saveRequestInProgress.set(false);
+		throw;
+	}
+
+	saveRequestInProgress.set(false);
 }
 
 int DOBObjectManager::updatePersistentObject(DistributedObject* object) {

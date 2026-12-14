@@ -51,6 +51,10 @@ namespace engine {
 
 		AtomicBoolean objectUpdateInProgress;
 
+		// Held by createBackup() from before the director lock until the synchronous part
+		// of the save returns; see createBackup() for why it must come that early.
+		AtomicBoolean saveRequestInProgress;
+
 		AtomicInteger totalUpdatedObjects;
 		AtomicInteger totalActuallyChangedObjects;
 
@@ -101,7 +105,7 @@ namespace engine {
 
 		virtual Reference<DistributedObjectStub*> loadPersistentObject(uint64 objid);
 
-		void createBackup(int flags = SAVE_DELTA);
+		void createBackup(int flags = SAVE_DELTA, bool waitIfBusy = false);
 
 		// Ask the NEXT scheduled save to emit the in-RAM class census. Does not save
 		// anything itself and does not block; returns immediately.
