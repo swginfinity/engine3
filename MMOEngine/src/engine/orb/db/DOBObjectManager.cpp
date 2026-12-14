@@ -128,8 +128,8 @@ bool DOBObjectManager::createBackup(int flags, bool waitIfBusy) {
 	// pausing workers, that save would wait on the worker's blockMutex forever and the whole
 	// server would hang. A refused caller returns at once, so a refused worker releases its
 	// blockMutex and the running save's barrier completes. A task worker therefore never waits.
-	// No reschedule on refusal: the save holding the guard always reschedules the periodic
-	// task itself, and an extra schedule() here could throw on the commit thread.
+	// Refusals do not reschedule here; the periodic task's run() re-arms through
+	// ensurePeriodicSaveScheduled() if no save is in progress.
 	Thread* thread = Thread::getCurrentThread();
 
 	if (waitIfBusy && thread != nullptr && thread->asTaskWorkerThread() != nullptr)
@@ -525,8 +525,13 @@ void DOBObjectManager::updateModifiedObjectsToDatabase(int flags) {
 		{
 			Locker locker(this);
 
-			if (!updateModifiedObjectsTask->isScheduled())
-				updateModifiedObjectsTask->schedule(UPDATETODATABASETIME);
+			if (!periodicSaveStopped && !updateModifiedObjectsTask->isScheduled()) {
+				try {
+					updateModifiedObjectsTask->schedule(UPDATETODATABASETIME);
+				} catch (Exception& e) {
+					error() << "updateModifiedObjectsToDatabase: could not reschedule the periodic save: " << e.getMessage();
+				}
+			}
 		}
 
 		return;
@@ -1214,7 +1219,7 @@ void DOBObjectManager::finishObjectUpdate() {
 
 		objectUpdateInProgress = false;
 
-		if (!updateModifiedObjectsTask->isScheduled()) {
+		if (!periodicSaveStopped && !updateModifiedObjectsTask->isScheduled()) {
 			try {
 				updateModifiedObjectsTask->schedule(UPDATETODATABASETIME);
 			} catch (Exception& e) {
@@ -1240,6 +1245,8 @@ void DOBObjectManager::finishObjectUpdate() {
 void DOBObjectManager::scheduleUpdateToDatabase() {
 	Locker locker(this);
 
+	periodicSaveStopped = false;
+
 	if (!updateModifiedObjectsTask->isScheduled())
 		updateModifiedObjectsTask->schedule(UPDATETODATABASETIME);
 }
@@ -1247,8 +1254,25 @@ void DOBObjectManager::scheduleUpdateToDatabase() {
 void DOBObjectManager::cancelUpdateModifiedObjectsTask() {
 	Locker locker(this);
 
+	periodicSaveStopped = true;
+
 	if (updateModifiedObjectsTask->isScheduled())
 		updateModifiedObjectsTask->cancel();
+}
+
+void DOBObjectManager::ensurePeriodicSaveScheduled() {
+	Locker locker(this);
+
+	// A save in progress re-arms from finishObjectUpdate when its commit ends; a stopped periodic save stays stopped.
+	if (objectUpdateInProgress || periodicSaveStopped || updateModifiedObjectsTask == nullptr || updateModifiedObjectsTask->isScheduled())
+		return;
+
+	try {
+		updateModifiedObjectsTask->schedule(UPDATETODATABASETIME);
+		warning() << "periodic save was not re-armed by the last save attempt; re-armed (next in " << UPDATETODATABASETIME / 1000 << " s)";
+	} catch (Exception& e) {
+		error() << "ensurePeriodicSaveScheduled: could not reschedule the periodic save: " << e.getMessage();
+	}
 }
 
 Reference<DistributedObjectStub*> DOBObjectManager::loadPersistentObject(uint64 objid) {

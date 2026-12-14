@@ -72,7 +72,10 @@ void CommitMasterTransactionThread::run() {
 
 		// threads is set (under blockMutex) only by startWatch(), so a wake without a save
 		// armed (a spurious condition-variable wakeup) finds it null and commits nothing.
-		if (doRun && threads != nullptr) {
+		// doRun is deliberately not tested: a save armed by startWatch() is committed even while
+		// shutting down; skipping it would leave objectUpdateInProgress set, leak
+		// objectsToDeleteFromRam and drop the transaction.
+		if (threads != nullptr) {
 			commitData();
 			committed = true;
 		}

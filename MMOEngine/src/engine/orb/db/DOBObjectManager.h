@@ -47,6 +47,10 @@ namespace engine {
 
 		Reference<Task*> updateModifiedObjectsTask;
 
+		// Set by cancelUpdateModifiedObjectsTask() (shutdown), cleared by scheduleUpdateToDatabase().
+		// While set, nothing re-arms the periodic save. Guarded by the manager lock.
+		bool periodicSaveStopped = false;
+
 		Vector<UpdateModifiedObjectsThread*> updateModifiedObjectsThreads;
 
 		AtomicBoolean objectUpdateInProgress;
@@ -138,6 +142,10 @@ namespace engine {
 		void scheduleUpdateToDatabase();
 
 		void cancelUpdateModifiedObjectsTask();
+
+		// Called by UpdateModifiedObjectsTask::run() after every periodic save attempt: re-arms
+		// the periodic save if no save is in progress, it is not stopped and nothing re-armed it.
+		void ensurePeriodicSaveScheduled();
 
 		void updateModifiedObjectsToDatabase(int flags);
 

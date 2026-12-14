@@ -19,8 +19,28 @@ namespace engine {
 		}
 
 		void run() {
-			if (DistributedObjectBroker::instance()->isRootBroker())
-				DistributedObjectBroker::instance()->getObjectManager()->createBackup();
+			if (!DistributedObjectBroker::instance()->isRootBroker())
+				return;
+
+			DOBObjectManager* objectManager = DistributedObjectBroker::instance()->getObjectManager();
+
+			// The periodic save is one-shot; a refusal (dumpRunning, another save starting) or a
+			// throw would otherwise leave it never re-armed. ensurePeriodicSaveScheduled() re-arms
+			// it after every attempt unless a save is in progress or it was stopped.
+			// Lock order: this task worker holds its own blockMutex, then takes the manager lock,
+			// the same order as updateModifiedObjectsToDatabase (barrier, then manager lock). The
+			// manager lock is never held while waiting on a worker's blockMutex (the save takes the
+			// barrier BEFORE the manager lock), so this cannot block a concurrent console save's
+			// barrier for longer than the brief lock.
+			try {
+				objectManager->createBackup();
+			} catch (...) {
+				objectManager->ensurePeriodicSaveScheduled();
+
+				throw;
+			}
+
+			objectManager->ensurePeriodicSaveScheduled();
 		}
 	};
 
