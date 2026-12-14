@@ -115,10 +115,10 @@ DOBObjectManager::DOBObjectManager() : Logger("ObjectManager") {
 	CommitMasterTransactionThread::instance()->start();
 }
 
-void DOBObjectManager::createBackup(int flags, bool waitIfBusy) {
+bool DOBObjectManager::createBackup(int flags, bool waitIfBusy) {
 	if (!DistributedObjectBroker::instance()->isRootBroker()) {
 		warning("remote backup creation not implemented yet");
-		return;
+		return false;
 	}
 
 	// Only one save may be on its way into the director at a time, and this guard must be
@@ -135,10 +135,22 @@ void DOBObjectManager::createBackup(int flags, bool waitIfBusy) {
 	if (waitIfBusy && thread != nullptr && thread->asTaskWorkerThread() != nullptr)
 		waitIfBusy = false;
 
+	// Both waits below are bounded to 600 s each. Before this, the shutdown save would hang
+	// forever in the same situation (a save that never finished); bounded, it logs which wait
+	// timed out and returns without saving, which makes the hang diagnosable.
+	static const int64 WAIT_IF_BUSY_TIMEOUT_MS = 600 * 1000;
+
+	Time guardWaitStart(Time::MONOTONIC_TIME);
+
 	while (!saveRequestInProgress.compareAndSet(false, true)) {
 		if (!waitIfBusy) {
 			error() << "createBackup: another save is starting on another thread; request refused";
-			return;
+			return false;
+		}
+
+		if (guardWaitStart.miliDifference(Time::MONOTONIC_TIME) >= WAIT_IF_BUSY_TIMEOUT_MS) {
+			error() << "createBackup: timed out after 600 s waiting for another save request to finish starting (save request guard); NOT saving";
+			return false;
 		}
 
 		Thread::sleep(100);
@@ -147,8 +159,17 @@ void DOBObjectManager::createBackup(int flags, bool waitIfBusy) {
 	// A waiting caller (the shutdown save) also lets the previous save's commit finish, so its
 	// own save is not refused as "already updating". Nothing new can start while we hold the guard.
 	if (waitIfBusy) {
-		while (objectUpdateInProgress)
+		Time updateWaitStart(Time::MONOTONIC_TIME);
+
+		while (objectUpdateInProgress) {
+			if (updateWaitStart.miliDifference(Time::MONOTONIC_TIME) >= WAIT_IF_BUSY_TIMEOUT_MS) {
+				error() << "createBackup: timed out after 600 s waiting for the previous save's commit to finish (objectUpdateInProgress); NOT saving";
+				saveRequestInProgress.set(false);
+				return false;
+			}
+
 			Thread::sleep(100);
+		}
 	}
 
 	try {
@@ -159,6 +180,8 @@ void DOBObjectManager::createBackup(int flags, bool waitIfBusy) {
 	}
 
 	saveRequestInProgress.set(false);
+
+	return true;
 }
 
 int DOBObjectManager::updatePersistentObject(DistributedObject* object) {
@@ -1182,22 +1205,30 @@ void DOBObjectManager::checkCommittedObjects() {
 }
 
 void DOBObjectManager::finishObjectUpdate() {
-	Locker _locker(this);
+	{
+		Locker _locker(this);
 
-	objectUpdateInProgress = false;
+		objectUpdateInProgress = false;
 
-	updateModifiedObjectsTask->schedule(UPDATETODATABASETIME);
+		if (!updateModifiedObjectsTask->isScheduled())
+			updateModifiedObjectsTask->schedule(UPDATETODATABASETIME);
 
-	info(true) << "marked updated objects: " << commas << totalUpdatedObjects
-			<< " committed objects: " << totalActuallyChangedObjects;
+		info(true) << "marked updated objects: " << commas << totalUpdatedObjects
+				<< " committed objects: " << totalActuallyChangedObjects;
 
-	saveCount++;
+		saveCount++;
+	}
 
+	// Called only AFTER the manager lock is released: finishBackup() takes the
+	// ObjectBrokerDirector lock (ObjectBrokerDirector::handleStateUpdate), and the save path
+	// takes director -> manager (updateModifiedObjectsToDatabase). Holding the manager lock
+	// here would take them manager -> director, the reverse order, and could deadlock.
 	ObjectBrokerAgent::instance()->finishBackup();
 }
 
 void DOBObjectManager::scheduleUpdateToDatabase() {
-	updateModifiedObjectsTask->schedule(UPDATETODATABASETIME);
+	if (!updateModifiedObjectsTask->isScheduled())
+		updateModifiedObjectsTask->schedule(UPDATETODATABASETIME);
 }
 
 void DOBObjectManager::cancelUpdateModifiedObjectsTask() {

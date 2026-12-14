@@ -105,7 +105,9 @@ namespace engine {
 
 		virtual Reference<DistributedObjectStub*> loadPersistentObject(uint64 objid);
 
-		void createBackup(int flags = SAVE_DELTA, bool waitIfBusy = false);
+		// Returns true if the save request was handed to the director; false if it was
+		// refused (another save starting), a waitIfBusy wait timed out, or this is not the root broker.
+		bool createBackup(int flags = SAVE_DELTA, bool waitIfBusy = false);
 
 		// Ask the NEXT scheduled save to emit the in-RAM class census. Does not save
 		// anything itself and does not block; returns immediately.
