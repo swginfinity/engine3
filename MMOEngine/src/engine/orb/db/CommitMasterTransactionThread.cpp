@@ -70,7 +70,9 @@ void CommitMasterTransactionThread::run() {
 
 		waitCondition.wait(&blockMutex);
 
-		if (doRun) {
+		// threads is set (under blockMutex) only by startWatch(), so a wake without a save
+		// armed (a spurious condition-variable wakeup) finds it null and commits nothing.
+		if (doRun && threads != nullptr) {
 			commitData();
 			committed = true;
 		}
