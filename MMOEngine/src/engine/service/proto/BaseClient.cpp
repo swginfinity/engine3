@@ -604,14 +604,19 @@ void BaseClient::sendSequenceLess(BasePacket* pack) {
 			if ((unreliableDropped++ % 1000) == 0)
 				warning() << "unreliable send queue full [" << sendUnreliableBuffer.size() << "], dropped " << unreliableDropped;
 
-			// Still re-arm the drain: a reschedule that threw earlier would otherwise strand a full queue.
-			if (!reentrantTask->isScheduled())
-				reentrantTask->scheduleInIoScheduler(10);
-
 			if (pack->getReferenceCount())
 				pack->release();
 			else
 				delete pack;
+
+			// Still re-arm the drain: a reschedule that threw earlier would otherwise strand a full queue. A throw
+			// here (e.g. the scheduler is blocked at shutdown) must not escape: sendPacket would disconnect on it.
+			if (!reentrantTask->isScheduled()) {
+				try {
+					reentrantTask->scheduleInIoScheduler(10);
+				} catch (Exception& e) {
+				}
+			}
 
 			return;
 		}
