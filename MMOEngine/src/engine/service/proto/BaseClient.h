@@ -103,11 +103,13 @@ namespace engine {
 		int configMaxSentPacketsPerTick = 20;
 		int configMaxOutstandingPackets = 5000;
 		int configMaxUnackedSequenceWindow = 50;
+		int configMaxInstandingPackets = 400;
 
 		int acknowledgedServerSequence = -1, realServerSequence = 0;
 		int resentPackets = 0;
 		int maxOutstanding = 0;
 		int numOutOfOrder = 0;
+		uint32 numInstandingDrops = 0;
 
 		BaseClientStats remoteStats = BaseClientStats();
 

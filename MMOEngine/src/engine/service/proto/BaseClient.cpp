@@ -77,6 +77,18 @@ namespace {
 		return CACHED_PROPERTY_VALUE(int, Core::getIntProperty, 50, "BaseClient.maxUnackedSequenceWindow");
 	}
 
+	int getMaxInstandingPackets() {
+		// Bound on out-of-order reliable packets held in receiveBuffer, both in count and in distance ahead of the
+		// expected seq. The client never has more than 400 reliable packets in flight.
+		auto value = CACHED_PROPERTY_VALUE(int, Core::getIntProperty, 400, "BaseClient.maxInstandingPackets");
+
+		if (value <= 0) {
+			value = 400;
+		}
+
+		return value;
+	}
+
 	int getMaxCheckupTime() {
 		return CACHED_PROPERTY_VALUE(int, Core::getIntProperty, 2000, "BaseClient.maxCheckupTime");
 	}
@@ -196,6 +208,13 @@ BaseClient::~BaseClient() {
 		netRequestEvent = nullptr;
 	}
 
+	// Out-of-order packets still buffered when the session ends (a gap that was never filled). Freed here and not in
+	// close(): getBufferedPacket reads receiveBuffer without the client lock, and nothing else holds us at refcount 0.
+	for (int i = 0; i < receiveBuffer.size(); ++i)
+		delete receiveBuffer.get(i);
+
+	receiveBuffer.removeAll();
+
 	if (!keepSocket)
 		ServiceClient::close();
 
@@ -274,6 +293,13 @@ void BaseClient::configureClient(bool force) {
 	if (configMaxUnackedSequenceWindow != newMaxUnackedSequenceWindow) {
 		configMaxUnackedSequenceWindow = newMaxUnackedSequenceWindow;
 		info() << "configureClient: configMaxUnackedSequenceWindow=" << configMaxUnackedSequenceWindow;
+	}
+
+	auto newMaxInstandingPackets = getMaxInstandingPackets();
+
+	if (configMaxInstandingPackets != newMaxInstandingPackets) {
+		configMaxInstandingPackets = newMaxInstandingPackets;
+		info() << "configureClient: configMaxInstandingPackets=" << configMaxInstandingPackets;
 	}
 
 	configVersion = currentConfigVersion;
@@ -940,6 +966,24 @@ bool BaseClient::validatePacket(Packet* pack) {
 
 		return false;
 	} else if (seq > (clientSequence & 0xFFFF)) {
+		uint16 expected = clientSequence & 0xFFFF;
+
+		// Bound receiveBuffer: no more than configMaxInstandingPackets entries, and none further ahead than that.
+		// A legitimate client never sends past expected + 399, so this fires on a flood or on a stalled stream (a
+		// buffered head seq that is never drained). Each entry is a copy of the decompressed packet, up to about
+		// 1 KB, so the buffer stays under about 400 KB per client.
+		// When the 16-bit wrap fix (F6) lands, this distance must become modular: (uint16) (seq - expected).
+		if ((int) seq - (int) expected >= configMaxInstandingPackets || receiveBuffer.size() >= configMaxInstandingPackets) {
+			// Drop as if lost: never ack and never send an OutOfOrderMessage for a dropped seq. The client treats
+			// 0x11 as a selective ack and never resends a seq it got one for, so that data would be lost for good.
+			if (++numInstandingDrops <= 10 || numInstandingDrops % 1000 == 0) {
+				warning() << "out-of-order seq " << seq << " beyond window (expected " << expected
+					<< ", buffered " << receiveBuffer.size() << ", drops " << numInstandingDrops << "), dropped";
+			}
+
+			return false;
+		}
+
 		BasePacket* packet = new BasePacket(pack, seq);
 		// receiveBuffer is NO_DUPLICATE: put() returns npos and does NOT take
 		// ownership when this seq is already buffered (a resend or a multi that
@@ -1783,6 +1827,7 @@ void BaseClient::reportStats(const String& msg) {
 			<< ", MaxBufferPacketsTickCount=" << configMaxBufferPacketsTickCount
 			<< ", MaxSentPacketsPerTick=" << configMaxSentPacketsPerTick
 			<< ", MaxOutstandingPackets=" << configMaxOutstandingPackets
+			<< ", MaxInstandingPackets=" << configMaxInstandingPackets
 		    << ", MinCheckupTime=" << getMinCheckupTime()
 			<< ", MaxCheckupTime=" << getMaxCheckupTime()
 			<< ", HealthCheckInterval=" << getHealthCheckInterval()
@@ -1823,6 +1868,7 @@ void BaseClient::reportStats(const String& msg) {
 		<< ", \"realServerSequence\": " << realServerSequence
 		<< ", \"sendBufferSize\": " << sendBuffer.size()
 		<< ", \"receiveBufferSize\": " << receiveBuffer.size()
+		<< ", \"instandingDrops\": " << numInstandingDrops
 		<< ", \"sequenceBufferSize\": " << sequenceBuffer.size()
 #ifdef LOCKFREE_BCLIENT_BUFFERS
 		<< ", \"isSendLockFreeBufferEmpty\": " << sendLockFreeBuffer->empty()
