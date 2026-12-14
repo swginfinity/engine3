@@ -104,12 +104,15 @@ namespace engine {
 		int configMaxOutstandingPackets = 5000;
 		int configMaxUnackedSequenceWindow = 50;
 		int configMaxInstandingPackets = 400;
+		int configMaxUnreliableQueue = 1024;
 
 		int acknowledgedServerSequence = -1, realServerSequence = 0;
 		int resentPackets = 0;
 		int maxOutstanding = 0;
 		int numOutOfOrder = 0;
 		uint32 numInstandingDrops = 0;
+		uint32 unreliableDropped = 0;
+		int maxUnreliableQueued = 0;
 
 		BaseClientStats remoteStats = BaseClientStats();
 

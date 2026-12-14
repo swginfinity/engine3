@@ -89,6 +89,20 @@ namespace {
 		return value;
 	}
 
+	int getMaxUnreliableQueue() {
+		// Bound on sendUnreliableBuffer (acks, out-of-order replies, net status, standalone messages). The drain is
+		// about 800 packets/s per client, so the default is about 1.3 s of backlog. A bad value must not drop every ack.
+		auto value = CACHED_PROPERTY_VALUE(int, Core::getIntProperty, 1024, "BaseClient.maxUnreliableQueue");
+
+		if (value <= 0) {
+			value = 1024;
+		} else if (value < 64) {
+			value = 64;
+		}
+
+		return value;
+	}
+
 	int getMaxCheckupTime() {
 		return CACHED_PROPERTY_VALUE(int, Core::getIntProperty, 2000, "BaseClient.maxCheckupTime");
 	}
@@ -300,6 +314,13 @@ void BaseClient::configureClient(bool force) {
 	if (configMaxInstandingPackets != newMaxInstandingPackets) {
 		configMaxInstandingPackets = newMaxInstandingPackets;
 		info() << "configureClient: configMaxInstandingPackets=" << configMaxInstandingPackets;
+	}
+
+	auto newMaxUnreliableQueue = getMaxUnreliableQueue();
+
+	if (configMaxUnreliableQueue != newMaxUnreliableQueue) {
+		configMaxUnreliableQueue = newMaxUnreliableQueue;
+		info() << "configureClient: configMaxUnreliableQueue=" << configMaxUnreliableQueue;
 	}
 
 	configVersion = currentConfigVersion;
@@ -563,7 +584,28 @@ void BaseClient::sendSequenceLess(BasePacket* pack) {
 #ifdef LOCKFREE_BCLIENT_BUFFERS
 		sendUnreliablePacket(pack);
 #else
+		// Tail-drop when the queue is full, never disconnect: everything here is unreliable, so a drop is the same as
+		// loss on the wire (a dropped ack is re-sent when the client retransmits).
+		if (sendUnreliableBuffer.size() >= configMaxUnreliableQueue) {
+			if ((unreliableDropped++ % 1000) == 0)
+				warning() << "unreliable send queue full [" << sendUnreliableBuffer.size() << "], dropped " << unreliableDropped;
+
+			// Still re-arm the drain: a reschedule that threw earlier would otherwise strand a full queue.
+			if (!reentrantTask->isScheduled())
+				reentrantTask->scheduleInIoScheduler(10);
+
+			if (pack->getReferenceCount())
+				pack->release();
+			else
+				delete pack;
+
+			return;
+		}
+
 		sendUnreliableBuffer.add(pack);
+
+		if (sendUnreliableBuffer.size() > maxUnreliableQueued)
+			maxUnreliableQueued = sendUnreliableBuffer.size();
 
 		if (!reentrantTask->isScheduled())
 			reentrantTask->scheduleInIoScheduler(10);
@@ -1828,6 +1870,7 @@ void BaseClient::reportStats(const String& msg) {
 			<< ", MaxSentPacketsPerTick=" << configMaxSentPacketsPerTick
 			<< ", MaxOutstandingPackets=" << configMaxOutstandingPackets
 			<< ", MaxInstandingPackets=" << configMaxInstandingPackets
+			<< ", MaxUnreliableQueue=" << configMaxUnreliableQueue
 		    << ", MinCheckupTime=" << getMinCheckupTime()
 			<< ", MaxCheckupTime=" << getMaxCheckupTime()
 			<< ", HealthCheckInterval=" << getHealthCheckInterval()
@@ -1874,6 +1917,8 @@ void BaseClient::reportStats(const String& msg) {
 		<< ", \"isSendLockFreeBufferEmpty\": " << sendLockFreeBuffer->empty()
 #else // LOCKFREE_BCLIENT_BUFFERS
 		<< ", \"sendUnreliableBufferSize\": " << sendUnreliableBuffer.size()
+		<< ", \"unreliableDropped\": " << unreliableDropped
+		<< ", \"maxUnreliableQueued\": " << maxUnreliableQueued
 #endif // LOCKFREE_BCLIENT_BUFFERS
 		<< ", \"hasError\": " << hasError()
 		<< ", \"msg\": \"" << msg << "\""
