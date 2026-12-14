@@ -164,7 +164,7 @@ bool DOBObjectManager::createBackup(int flags, bool waitIfBusy) {
 		while (objectUpdateInProgress) {
 			if (updateWaitStart.miliDifference(Time::MONOTONIC_TIME) >= WAIT_IF_BUSY_TIMEOUT_MS) {
 				error() << "createBackup: timed out after 600 s waiting for the previous save's commit to finish (objectUpdateInProgress); NOT saving";
-				saveRequestInProgress.set(false);
+				saveRequestInProgress.set(false, std::memory_order_release);
 				return false;
 			}
 
@@ -175,11 +175,11 @@ bool DOBObjectManager::createBackup(int flags, bool waitIfBusy) {
 	try {
 		ObjectBrokerDirector::instance()->createBackup(flags);
 	} catch (...) {
-		saveRequestInProgress.set(false);
+		saveRequestInProgress.set(false, std::memory_order_release);
 		throw;
 	}
 
-	saveRequestInProgress.set(false);
+	saveRequestInProgress.set(false, std::memory_order_release);
 
 	return true;
 }
@@ -522,8 +522,12 @@ void DOBObjectManager::updateModifiedObjectsToDatabase(int flags) {
 	if (lockers == nullptr) {
 		error("updateModifiedObjectsToDatabase: save barrier aborted (a worker did not quiesce in time); skipping this save and rescheduling");
 
-		if (!updateModifiedObjectsTask->isScheduled())
-			updateModifiedObjectsTask->schedule(UPDATETODATABASETIME);
+		{
+			Locker locker(this);
+
+			if (!updateModifiedObjectsTask->isScheduled())
+				updateModifiedObjectsTask->schedule(UPDATETODATABASETIME);
+		}
 
 		return;
 	}
@@ -1210,8 +1214,13 @@ void DOBObjectManager::finishObjectUpdate() {
 
 		objectUpdateInProgress = false;
 
-		if (!updateModifiedObjectsTask->isScheduled())
-			updateModifiedObjectsTask->schedule(UPDATETODATABASETIME);
+		if (!updateModifiedObjectsTask->isScheduled()) {
+			try {
+				updateModifiedObjectsTask->schedule(UPDATETODATABASETIME);
+			} catch (Exception& e) {
+				error() << "finishObjectUpdate: could not reschedule the periodic save: " << e.getMessage();
+			}
+		}
 
 		info(true) << "marked updated objects: " << commas << totalUpdatedObjects
 				<< " committed objects: " << totalActuallyChangedObjects;
@@ -1223,10 +1232,14 @@ void DOBObjectManager::finishObjectUpdate() {
 	// ObjectBrokerDirector lock (ObjectBrokerDirector::handleStateUpdate), and the save path
 	// takes director -> manager (updateModifiedObjectsToDatabase). Holding the manager lock
 	// here would take them manager -> director, the reverse order, and could deadlock.
+	// CommitMasterTransactionThread::run() also calls this with blockMutex released, for the
+	// same reason: a save holds the director lock and then takes blockMutex in startWatch().
 	ObjectBrokerAgent::instance()->finishBackup();
 }
 
 void DOBObjectManager::scheduleUpdateToDatabase() {
+	Locker locker(this);
+
 	if (!updateModifiedObjectsTask->isScheduled())
 		updateModifiedObjectsTask->schedule(UPDATETODATABASETIME);
 }

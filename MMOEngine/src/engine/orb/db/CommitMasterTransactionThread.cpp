@@ -50,12 +50,12 @@ void CommitMasterTransactionThread::startWatch(engine::db::berkeley::Transaction
 	fatal(workers != nullptr) << "workers is null";
 	fatal(objectsToCollect != nullptr) << "objectsToCollect is null";
 
+	blockMutex.lock();
+
 	transaction = trans;
 	threads = workers;
 	numberOfThreads = number;
 	objectsToDeleteFromRam = objectsToCollect;
-
-	blockMutex.lock();
 
 	waitCondition.signal(&blockMutex);
 
@@ -64,12 +64,15 @@ void CommitMasterTransactionThread::startWatch(engine::db::berkeley::Transaction
 
 void CommitMasterTransactionThread::run() {
 	while (doRun) {
+		bool committed = false;
+
 		blockMutex.lock();
 
 		waitCondition.wait(&blockMutex);
 
 		if (doRun) {
 			commitData();
+			committed = true;
 		}
 
 		transaction = nullptr;
@@ -77,6 +80,17 @@ void CommitMasterTransactionThread::run() {
 		objectsToDeleteFromRam = nullptr;
 
 		blockMutex.unlock();
+
+		// finishObjectUpdate() runs AFTER blockMutex is released and the fields are cleared, for
+		// two reasons: (1) it ends in finishBackup(), which takes the ObjectBrokerDirector lock,
+		// while a save holds the director lock and then takes blockMutex in startWatch(); holding
+		// blockMutex here would take them in the reverse order and could hang the server; (2) it
+		// clears objectUpdateInProgress, which lets the next save start, so the next save cannot
+		// reach startWatch() until this cycle's fields are cleared. A startWatch() signal that
+		// arrives while this thread is not yet waiting is kept by Condition (signalCount), so it
+		// is not lost.
+		if (committed)
+			DistributedObjectBroker::instance()->getObjectManager()->finishObjectUpdate();
 	}
 }
 
@@ -162,7 +176,7 @@ void CommitMasterTransactionThread::commitData() NO_THREAD_SAFETY_ANALYSIS {
 	int commitRet = 0;
 	// 🔴 SAMPLED THE INSTANT THE COMMIT RETURNS, not at the end of commitData(). The marker
 	// answers "when did we last successfully SAVE", so it must carry the COMMIT's clock.
-	// Sampling it further down -- after checkCommittedObjects(), garbageCollect() and
+	// Sampling it further down -- after checkCommittedObjects(), garbageCollect() and run()'s
 	// finishObjectUpdate() -- overstates freshness by the length of that tail, which on a
 	// large GC pass is not small (a 743,794-candidate pass was observed taking minutes).
 	// That lag was a review finding, and the first version of this change did NOT fix it:
@@ -206,7 +220,7 @@ void CommitMasterTransactionThread::commitData() NO_THREAD_SAFETY_ANALYSIS {
 
 	objectManager->info(true) << "deleted from ram " << objs << " objects";
 
-	objectManager->finishObjectUpdate();
+	// finishObjectUpdate() is NOT called here: run() calls it after releasing blockMutex.
 
 	// 🔴 A MARKER FILE, NOT A LOG LINE -- and the reason is that core3.log cannot carry a
 	// heartbeat. Its flush is gated on `syncGlobalLog || forceSync` (Logger.cpp:270), and
