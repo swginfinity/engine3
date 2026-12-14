@@ -16,7 +16,7 @@ namespace engine {
 		uint32 refusedConnections = 0;
 		Time lastRefusalWarning = Time((uint32) 0);
 
-		// DatagramService.enforceGlobalCap: count-only logging of the connection count, at most once per 10 s.
+		// DatagramService.logConnectionCount: count-only logging of the connection count, at most once per 10 s.
 		bool logConnectionCount = false;
 		Time lastConnectionCountLog = Time((uint32) 0);
 

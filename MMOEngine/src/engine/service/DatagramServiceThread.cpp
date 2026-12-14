@@ -32,7 +32,7 @@ void DatagramServiceThread::start(int p, int mconn) {
 
 	// The global mconn cap is NOT enforced: a spoofed flood could fill it and lock out every new login. This only
 	// turns on count-only logging of the connection count against it.
-	logConnectionCount = Core::getIntProperty("DatagramService.enforceGlobalCap", 0) != 0;
+	logConnectionCount = Core::getIntProperty("DatagramService.logConnectionCount", 0) != 0;
 
 	clients = new ServiceClientMap(mconn, maxPerIP);
 

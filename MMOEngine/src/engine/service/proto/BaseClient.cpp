@@ -82,8 +82,12 @@ namespace {
 		// expected seq. The client never has more than 400 reliable packets in flight.
 		auto value = CACHED_PROPERTY_VALUE(int, Core::getIntProperty, 400, "BaseClient.maxInstandingPackets");
 
-		if (value <= 0) {
+		// Below 400 a healthy laggy client's in-window packets would be dropped and only recovered by resend timers;
+		// far above it the cap stops bounding memory. Keep it in [400, 4096].
+		if (value < 400) {
 			value = 400;
+		} else if (value > 4096) {
+			value = 4096;
 		}
 
 		return value;
@@ -222,8 +226,8 @@ BaseClient::~BaseClient() {
 		netRequestEvent = nullptr;
 	}
 
-	// Out-of-order packets still buffered when the session ends (a gap that was never filled). Freed here and not in
-	// close(): getBufferedPacket reads receiveBuffer without the client lock, and nothing else holds us at refcount 0.
+	// Out-of-order packets still buffered when the session ends (a gap that was never filled). Freed here: nothing else
+	// holds us at refcount 0, so no lock is needed.
 	for (int i = 0; i < receiveBuffer.size(); ++i)
 		delete receiveBuffer.get(i);
 
@@ -1077,6 +1081,10 @@ bool BaseClient::validatePacket(Packet* pack) {
 }
 
 BasePacket* BaseClient::getBufferedPacket() {
+	// validatePacket puts into receiveBuffer under this lock; take it here too so the head read and remove(0)
+	// cannot interleave with a put. Recursive mutex, and callers hold no other lock.
+	Locker locker(this);
+
 	if (!receiveBuffer.isEmpty()) {
 		BasePacket* packet = receiveBuffer.get(0);
 
