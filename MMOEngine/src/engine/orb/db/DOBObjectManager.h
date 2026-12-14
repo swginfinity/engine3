@@ -51,6 +51,10 @@ namespace engine {
 		// While set, nothing re-arms the periodic save. Guarded by the manager lock.
 		bool periodicSaveStopped = false;
 
+		// Set by refuseFurtherSaves() once the shutdown save is done; every later save is refused.
+		// Guarded by the manager lock.
+		bool finalSaveDone = false;
+
 		Vector<UpdateModifiedObjectsThread*> updateModifiedObjectsThreads;
 
 		AtomicBoolean objectUpdateInProgress;
@@ -146,6 +150,13 @@ namespace engine {
 		// Called by UpdateModifiedObjectsTask::run() after every periodic save attempt: re-arms
 		// the periodic save if no save is in progress, it is not stopped and nothing re-armed it.
 		void ensurePeriodicSaveScheduled();
+
+		// Manager-locked read of periodicSaveStopped; UpdateModifiedObjectsTask::run() does not
+		// save once the periodic save is stopped.
+		bool isPeriodicSaveStopped();
+
+		// Called by the server's shutdown after the shutdown save: every later save is refused.
+		void refuseFurtherSaves();
 
 		void updateModifiedObjectsToDatabase(int flags);
 

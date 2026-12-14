@@ -63,18 +63,32 @@ void CommitMasterTransactionThread::startWatch(engine::db::berkeley::Transaction
 }
 
 void CommitMasterTransactionThread::run() {
-	while (doRun) {
+	// Every doRun/threads test is made under blockMutex. The loop ends only when stopped AND
+	// no save is armed, so the thread never exits with a save armed.
+	while (true) {
 		bool committed = false;
 
 		blockMutex.lock();
 
-		waitCondition.wait(&blockMutex);
+		// Wait only while running with no save armed. startWatch() sets threads and shutdown()
+		// clears doRun, both under blockMutex, so testing them here (under the same lock) cannot
+		// miss either: an armed save is committed without waiting, and a stopped thread does not
+		// wait. Without this test a shutdown() landing between an unlocked doRun read and the
+		// wait was lost (broadcast() keeps no signal when nobody waits) and join() hung forever.
+		if (doRun && threads == nullptr)
+			waitCondition.wait(&blockMutex);
+
+		if (threads == nullptr && !doRun) {
+			blockMutex.unlock();
+
+			break;
+		}
 
 		// threads is set (under blockMutex) only by startWatch(), so a wake without a save
 		// armed (a spurious condition-variable wakeup) finds it null and commits nothing.
-		// doRun is deliberately not tested: a save armed by startWatch() is committed even while
-		// shutting down; skipping it would leave objectUpdateInProgress set, leak
-		// objectsToDeleteFromRam and drop the transaction.
+		// doRun is deliberately not tested for the commit: a save armed by startWatch() is
+		// committed even while shutting down; skipping it would leave objectUpdateInProgress set,
+		// leak objectsToDeleteFromRam and drop the transaction.
 		if (threads != nullptr) {
 			commitData();
 			committed = true;
@@ -91,18 +105,25 @@ void CommitMasterTransactionThread::run() {
 		// while a save holds the director lock and then takes blockMutex in startWatch(); holding
 		// blockMutex here would take them in the reverse order and could hang the server; (2) it
 		// clears objectUpdateInProgress, which lets the next save start, so the next save cannot
-		// reach startWatch() until this cycle's fields are cleared. A startWatch() signal that
-		// arrives while this thread is not yet waiting is kept by Condition (signalCount), so it
-		// is not lost.
+		// reach startWatch() until this cycle's fields are cleared. A save armed while this thread
+		// is not waiting is not lost: the wait above is skipped when threads is already set. (A
+		// startWatch() signal() with no waiter is also kept by Condition's signalCount, so a later
+		// wait may return once with nothing armed, which the null check absorbs; shutdown()'s
+		// broadcast() keeps nothing, which is why doRun is tested under blockMutex before waiting.)
+		// After a commit the loop goes round again even when stopped: the exit test above is the
+		// only way out, so a save armed after this commit (e.g. the shutdown save) is committed
+		// before the thread exits.
 		if (committed)
 			DistributedObjectBroker::instance()->getObjectManager()->finishObjectUpdate();
 	}
 }
 
 void CommitMasterTransactionThread::shutdown() {
-	doRun = false;
-
+	// doRun is cleared under blockMutex so run() either sees it before deciding to wait or is
+	// already waiting and receives the broadcast.
 	blockMutex.lock();
+
+	doRun = false;
 
 	waitCondition.broadcast(&blockMutex);
 

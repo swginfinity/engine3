@@ -541,73 +541,169 @@ void DOBObjectManager::updateModifiedObjectsToDatabase(int flags) {
 
 	Locker _locker(this);
 
+	// After the shutdown save nothing may start another save (a periodic run already executing,
+	// or a save that waited in the barrier past the shutdown save's bounded waits).
+	if (finalSaveDone) {
+#ifdef WITH_STM
+		TransactionalMemoryManager::instance()->unblockTransactions();
+#endif
+		Core::getTaskManager()->unblockTaskManager(lockers);
+
+		delete objectsToDeleteFromRAM;
+
+		error() << "updateModifiedObjectsToDatabase: save refused: shutdown save already done";
+
+		return;
+	}
+
 	objectUpdateInProgress = true;
 
 	engine::db::berkeley::Transaction* transaction = nullptr;
 
-	if (rootBroker) {
-		databaseManager->updateLastUsedObjectID(getNextFreeObjectID());
+	// A throw between setting objectUpdateInProgress and startWatch() would leave the flag set
+	// forever (only finishObjectUpdate clears it, and only after startWatch): every later save
+	// is refused, the periodic save is never re-armed, and the shutdown wait on
+	// isObjectUpdateInProgress() never ends. The catch below always releases the save barrier
+	// and, if the update workers have not yet been handed the transaction, undoes what this
+	// save set up, still under the manager lock; then it rethrows.
+	UpdateCollection collection;
+	bool taskManagerUnblocked = false;
+	bool transactionHandedToWorkers = false;
+#ifdef WITH_STM
+	bool transactionsUnblocked = false;
+#endif
 
-		ObjectDatabaseManager::instance()->commitLocalTransaction();
+	auto undoFailedSave = [&](const String& what) {
+#ifdef WITH_STM
+		if (!transactionsUnblocked)
+			TransactionalMemoryManager::instance()->unblockTransactions();
+#endif
 
-		fatal(!ObjectDatabaseManager::instance()->failCheck(), "database needs recovery");
+		if (!taskManagerUnblocked)
+			Core::getTaskManager()->unblockTaskManager(lockers);
 
-		transaction = ObjectDatabaseManager::instance()->startTransaction();
-	}
+		// Once executeUpdateThreads / executeDeltaUpdateThreads has started, update workers may
+		// hold the transaction (setTransaction) and wait for the master commit, then begin child
+		// transactions under it in commitLocalTransaction(). Undoing the save then would hand a
+		// later save workers that are mid-cycle, and Transaction::abort() deletes the handle they
+		// hold. So the flag stays set (no later save starts), and the transaction and
+		// objectsToDeleteFromRAM are left alone.
+		if (transactionHandedToWorkers) {
+			error() << "updateModifiedObjectsToDatabase: save failed after the update workers took it: " << what
+				<< "; periodic saving stays stopped until restart (flag left set so no later save reuses those workers)";
 
-	if (updateModifiedObjectsTask->isScheduled())
-		updateModifiedObjectsTask->cancel();
+			return;
+		}
 
-	Timer copy;
-	copy.start();
+		objectUpdateInProgress = false;
 
-	auto collection = collectModifiedObjectsFromThreads(*lockers, flags);
+		if (transaction != nullptr) {
+			transaction->abort();
+			transaction = nullptr;
+		}
 
-	if (!(flags & SAVE_FULL) && saveMode && (saveDeltaCount++ < saveDeltas)) {
-		info("running delta update", true);
+		// The try cancelled the periodic task before the throw; re-arm it, or a failed save
+		// started from elsewhere (e.g. the console) would stop periodic saving for good.
+		if (!periodicSaveStopped && !updateModifiedObjectsTask->isScheduled()) {
+			try {
+				updateModifiedObjectsTask->schedule(UPDATETODATABASETIME);
+			} catch (Exception& e) {
+				error() << "updateModifiedObjectsToDatabase: could not reschedule the periodic save: " << e.getMessage();
+			}
+		}
 
-		executeDeltaUpdateThreads(collection, transaction, flags);
-	} else {
-		info("running full update", true);
+		// startWatch() did not take it: it is the last call in the try, so the catch runs only
+		// when it did not complete.
+		delete objectsToDeleteFromRAM;
+		objectsToDeleteFromRAM = nullptr;
 
-		executeUpdateThreads(&objectsToUpdate, &objectsToDelete,
+		error() << "updateModifiedObjectsToDatabase: save failed before commit: " << what << "; flag cleared";
+	};
+
+	try {
+		if (rootBroker) {
+			databaseManager->updateLastUsedObjectID(getNextFreeObjectID());
+
+			ObjectDatabaseManager::instance()->commitLocalTransaction();
+
+			fatal(!ObjectDatabaseManager::instance()->failCheck(), "database needs recovery");
+
+			transaction = ObjectDatabaseManager::instance()->startTransaction();
+		}
+
+		if (updateModifiedObjectsTask->isScheduled())
+			updateModifiedObjectsTask->cancel();
+
+		Timer copy;
+		copy.start();
+
+		collection = collectModifiedObjectsFromThreads(*lockers, flags);
+
+		transactionHandedToWorkers = true;
+
+		if (!(flags & SAVE_FULL) && saveMode && (saveDeltaCount++ < saveDeltas)) {
+			info("running delta update", true);
+
+			executeDeltaUpdateThreads(collection, transaction, flags);
+		} else {
+			info("running full update", true);
+
+			executeUpdateThreads(&objectsToUpdate, &objectsToDelete,
                                  objectsToDeleteFromRAM, transaction, flags);
 
-		saveDeltaCount = 0;
-	}
+			saveDeltaCount = 0;
+		}
 
 #ifdef WITH_STM
-	TransactionalMemoryManager::instance()->unblockTransactions();
+		TransactionalMemoryManager::instance()->unblockTransactions();
+		transactionsUnblocked = true;
 #endif
-	auto copyTime = copy.stopMs();
+		auto copyTime = copy.stopMs();
 
-	Core::getTaskManager()->unblockTaskManager(lockers);
+		Core::getTaskManager()->unblockTaskManager(lockers);
+		taskManagerUnblocked = true;
 
-	info(true) << "copied objects into ram in "
-	       << copyTime << " ms";
+		info(true) << "copied objects into ram in "
+		       << copyTime << " ms";
 
-	if (flags & SAVE_FULL && flags & (SAVE_DUMP | SAVE_JSON)) {
-		Time startTime;
-		StringBuffer buf;
-		buf << "log/save-dumps";
+		// A failed dump must not fail the save: log it and go on to startWatch().
+		if (flags & SAVE_FULL && flags & (SAVE_DUMP | SAVE_JSON)) {
+			try {
+				Time startTime;
+				StringBuffer buf;
+				buf << "log/save-dumps";
 
-		File::mkpath(buf.toString());
+				File::mkpath(buf.toString());
 
-		buf << "/dump-" << startTime.getTime();
+				buf << "/dump-" << startTime.getTime();
 
-		String baseFilename = buf.toString();
+				String baseFilename = buf.toString();
 
-		if (flags & SAVE_DUMP) {
-			dumpSnapshot(baseFilename, startTime, &objectsToUpdate, &objectsToDelete, objectsToDeleteFromRAM, flags);
+				if (flags & SAVE_DUMP) {
+					dumpSnapshot(baseFilename, startTime, &objectsToUpdate, &objectsToDelete, objectsToDeleteFromRAM, flags);
+				}
+
+				if (flags & SAVE_JSON) {
+					dumpRAMtoJSON(baseFilename, startTime);
+				}
+			} catch (Exception& e) {
+				error() << "updateModifiedObjectsToDatabase: save dump failed: " << e.getMessage() << "; continuing the save";
+			} catch (...) {
+				error() << "updateModifiedObjectsToDatabase: save dump failed: unknown exception; continuing the save";
+			}
 		}
 
-		if (flags & SAVE_JSON) {
-			dumpRAMtoJSON(baseFilename, startTime);
-		}
+		CommitMasterTransactionThread::instance()->startWatch(transaction, &updateModifiedObjectsThreads,
+				updateModifiedObjectsThreads.size(), objectsToDeleteFromRAM);
+	} catch (Exception& e) {
+		undoFailedSave(e.getMessage());
+
+		throw;
+	} catch (...) {
+		undoFailedSave("unknown exception");
+
+		throw;
 	}
-
-	CommitMasterTransactionThread::instance()->startWatch(transaction, &updateModifiedObjectsThreads,
-			updateModifiedObjectsThreads.size(), objectsToDeleteFromRAM);
 
 #ifndef WITH_STM
 	_locker.release();
@@ -705,92 +801,112 @@ void DOBObjectManager::dumpRAMtoJSON(const String& baseDirname, Time timestamp) 
 		return;
 	}
 
-	static int numThreads = Core::getIntProperty("ObjectManager.maxDumpThreads", Math::max(1, (int) System::getOnlineProcessors() / 4 * 3));
-	int objCount = localObjectDirectory.getObjectHashTable().size();
-	int objsPerTask = objCount / numThreads;
+	// From here until WaitRAMtoJSON is queued, a throw would leave dumpRunning set forever and
+	// every later save would be refused; clear it and rethrow.
+	try {
+		static int numThreads = Core::getIntProperty("ObjectManager.maxDumpThreads", Math::max(1, (int) System::getOnlineProcessors() / 4 * 3));
+		int objCount = localObjectDirectory.getObjectHashTable().size();
+		int objsPerTask = objCount / numThreads;
 
-	info(true) << "Dumping " << commas << objCount << " RAM objects to " << baseDirname << "/ using " << numThreads << " threads.";
+		info(true) << "Dumping " << commas << objCount << " RAM objects to " << baseDirname << "/ using " << numThreads << " threads.";
 
-	static TaskQueue* customQueue = []() { return Core::getTaskManager()->initializeCustomQueue("RAMtoJSON", numThreads); }();
+		static TaskQueue* customQueue = []() { return Core::getTaskManager()->initializeCustomQueue("RAMtoJSON", numThreads); }();
 
-	File::mkpath(baseDirname);
+		File::mkpath(baseDirname);
 
-	StringBuffer buf;
-	buf << baseDirname << "/ram-dump-" << timestamp.getTime();
-	String baseFilename = buf.toString();
+		StringBuffer buf;
+		buf << baseDirname << "/ram-dump-" << timestamp.getTime();
+		String baseFilename = buf.toString();
 
-	auto iterator = localObjectDirectory.getObjectHashTable().iterator();
-	int countQueued = 0;
-	int taskNumber = 0;
-	Vector<uint64> oidsToDump;
+		auto iterator = localObjectDirectory.getObjectHashTable().iterator();
+		int countQueued = 0;
+		int taskNumber = 0;
+		Vector<uint64> oidsToDump;
 
-	Timer profileQueue;
-	Time now, last_rpt;
-	auto startNanos = now.getNanoTime();
+		Timer profileQueue;
+		Time now, last_rpt;
+		auto startNanos = now.getNanoTime();
 
-	profileQueue.start();
+		profileQueue.start();
 
-	while (iterator.hasNext()) {
-		DistributedObjectAdapter* adapter = iterator.getNextValue();
+		while (iterator.hasNext()) {
+			DistributedObjectAdapter* adapter = iterator.getNextValue();
 
-		DistributedObject* dobObject = adapter->getStub();
+			DistributedObject* dobObject = adapter->getStub();
 
-		ManagedObject* managedObject = static_cast<ManagedObject*>(dobObject);
+			ManagedObject* managedObject = static_cast<ManagedObject*>(dobObject);
 
-		if (managedObject != nullptr) {
-			oidsToDump.add(managedObject->_getObjectID());
-			++countQueued;
+			if (managedObject != nullptr) {
+				oidsToDump.add(managedObject->_getObjectID());
+				++countQueued;
+			}
+
+			if (oidsToDump.size() >= objsPerTask) {
+				dispatchDumpTask("RAMtoJSON", baseFilename, oidsToDump, ++taskNumber);
+				oidsToDump.removeRange(0, oidsToDump.size());
+			}
+
+			now.updateToCurrentTime();
+			int delta = now.getTime() - last_rpt.getTime();
+
+			if (delta > 5) {
+				last_rpt.updateToCurrentTime();
+				auto elapsedMs = profileQueue.elapsedToNow() / 1000000;
+				auto ps = countQueued / (elapsedMs / 1000.0f);
+				info(true) << "Queued " << commas << countQueued << " objects (" << ps << "/s) for dump.";
+			}
 		}
 
-		if (oidsToDump.size() >= objsPerTask) {
+		if (oidsToDump.size() > 0) {
 			dispatchDumpTask("RAMtoJSON", baseFilename, oidsToDump, ++taskNumber);
-			oidsToDump.removeRange(0, oidsToDump.size());
 		}
 
-		now.updateToCurrentTime();
-		int delta = now.getTime() - last_rpt.getTime();
-
-		if (delta > 5) {
-			last_rpt.updateToCurrentTime();
-			auto elapsedMs = profileQueue.elapsedToNow() / 1000000;
-			auto ps = countQueued / (elapsedMs / 1000.0f);
-			info(true) << "Queued " << commas << countQueued << " objects (" << ps << "/s) for dump.";
-		}
-	}
-
-	if (oidsToDump.size() > 0) {
-		dispatchDumpTask("RAMtoJSON", baseFilename, oidsToDump, ++taskNumber);
-	}
-
-	auto elapsedMs = profileQueue.stopMs();
-	auto ps = elapsedMs > 0 ? countQueued / (elapsedMs / 1000.0f) : countQueued;
-
-	info(true)
-		<< "Queued " << commas << countQueued
-		<< " objects for JSON dump to " << baseFilename << "/"
-		<< " in " << msToString(elapsedMs) << " (" << ps << "/s)";
-
-	Core::getTaskManager()->executeTask([baseFilename, countQueued, startNanos]() {
-		Logger log;
-
-		log.setLoggingName("RAMtoJSON");
-		log.setLogLevel(LogLevel::INFO);
-		log.setLogToConsole(true);
-
-		log.info(true) << "Waiting for RAMtoJSON to finish.";
-		Core::getTaskManager()->waitForQueueToFinish("RAMtoJSON");
-
-		Time now;
-		auto elapsedMs = (now.getNanoTime() - startNanos) / 1000000.0;
+		auto elapsedMs = profileQueue.stopMs();
 		auto ps = elapsedMs > 0 ? countQueued / (elapsedMs / 1000.0f) : countQueued;
 
-		log.info(true)
-		    << "RAMtoJSON finished dumping " << commas << countQueued
-			<< " objects as JSON to " << baseFilename
+		info(true)
+			<< "Queued " << commas << countQueued
+			<< " objects for JSON dump to " << baseFilename << "/"
 			<< " in " << msToString(elapsedMs) << " (" << ps << "/s)";
 
-		DOBObjectManager::dumpRunning.set(false);
-	}, "WaitRAMtoJSON");
+		Core::getTaskManager()->executeTask([baseFilename, countQueued, startNanos]() {
+			// dumpRunning is cleared on every exit from this task, or every later save is refused.
+			// A throw is logged here, not rethrown.
+			try {
+				Logger log;
+
+				log.setLoggingName("RAMtoJSON");
+				log.setLogLevel(LogLevel::INFO);
+				log.setLogToConsole(true);
+
+				log.info(true) << "Waiting for RAMtoJSON to finish.";
+				Core::getTaskManager()->waitForQueueToFinish("RAMtoJSON");
+
+				Time now;
+				auto elapsedMs = (now.getNanoTime() - startNanos) / 1000000.0;
+				auto ps = elapsedMs > 0 ? countQueued / (elapsedMs / 1000.0f) : countQueued;
+
+				log.info(true)
+				    << "RAMtoJSON finished dumping " << commas << countQueued
+					<< " objects as JSON to " << baseFilename
+					<< " in " << msToString(elapsedMs) << " (" << ps << "/s)";
+			} catch (Exception& e) {
+				Logger log("RAMtoJSON");
+				log.error() << "WaitRAMtoJSON failed: " << e.getMessage() << "; dumpRunning cleared";
+			} catch (...) {
+				Logger log("RAMtoJSON");
+				log.error() << "WaitRAMtoJSON failed: unknown exception; dumpRunning cleared";
+			}
+
+			DOBObjectManager::dumpRunning.set(false);
+		}, "WaitRAMtoJSON");
+	} catch (...) {
+		dumpRunning.set(false);
+
+		error() << "dumpRAMtoJSON: failed before the dump was fully queued; dumpRunning cleared";
+
+		throw;
+	}
 }
 
 void DOBObjectManager::dispatchDumpTask(const String& queueName, const String& baseFilename, Vector<uint64> oidsToDump, int taskNumber) {
@@ -1247,8 +1363,13 @@ void DOBObjectManager::scheduleUpdateToDatabase() {
 
 	periodicSaveStopped = false;
 
-	if (!updateModifiedObjectsTask->isScheduled())
-		updateModifiedObjectsTask->schedule(UPDATETODATABASETIME);
+	if (!updateModifiedObjectsTask->isScheduled()) {
+		try {
+			updateModifiedObjectsTask->schedule(UPDATETODATABASETIME);
+		} catch (Exception& e) {
+			error() << "scheduleUpdateToDatabase: could not schedule the periodic save: " << e.getMessage();
+		}
+	}
 }
 
 void DOBObjectManager::cancelUpdateModifiedObjectsTask() {
@@ -1273,6 +1394,20 @@ void DOBObjectManager::ensurePeriodicSaveScheduled() {
 	} catch (Exception& e) {
 		error() << "ensurePeriodicSaveScheduled: could not reschedule the periodic save: " << e.getMessage();
 	}
+}
+
+bool DOBObjectManager::isPeriodicSaveStopped() {
+	Locker locker(this);
+
+	return periodicSaveStopped;
+}
+
+void DOBObjectManager::refuseFurtherSaves() {
+	Locker locker(this);
+
+	finalSaveDone = true;
+
+	info(true) << "further saves refused (shutdown)";
 }
 
 Reference<DistributedObjectStub*> DOBObjectManager::loadPersistentObject(uint64 objid) {
