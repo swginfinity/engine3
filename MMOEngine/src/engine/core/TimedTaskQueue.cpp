@@ -191,6 +191,10 @@ Task* TimedTaskQueue::get() {
 				msg << "condition error (" << res << ")";
 
 			warning(msg);
+
+			waitingForTask = false;
+			condMutex->unlock();
+
 			return nullptr;
 		}
 
