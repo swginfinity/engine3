@@ -82,8 +82,34 @@ extern "C" {
 #include <lauxlib.h>
 }
 
+#include <cstdio>
+#include <exception>
+#include <typeinfo>
+
+#include "system/lang/Exception.h"
+
 namespace engine {
 namespace lua {
+
+// liblua is a C build: a C++ exception must never unwind through it. The raise (a longjmp) happens
+// only after the exception and every C++ object of the body are destroyed. Keep this frame free of
+// objects with destructors. No catch (...): it would swallow thread cancellation. The two types that
+// still pass (TransactionAbortedException, DeadlockException) exist only in STM builds and in tests.
+template<class Body> int callGuarded(lua_State* L, Body body) {
+  char message[1024];
+
+  try {
+    return body();
+  } catch (const sys::lang::Exception& e) {
+    snprintf(message, sizeof(message), "C++ exception %s: %s", typeid(e).name(), e.getMessage().toCharArray());
+  } catch (const std::exception& e) {
+    snprintf(message, sizeof(message), "C++ exception %s: %s", typeid(e).name(), e.what());
+  }
+
+  lua_settop(L, 0); // the body may have filled the stack
+
+  return luaL_error(L, "%s", message);
+}
 
 template<class T> class Luna {
   public:
@@ -104,7 +130,7 @@ template<class T> class Luna {
     }
 
     static int constructor(lua_State *L) {
-      return inject(L, new T(L));
+      return callGuarded(L, [&] { return inject(L, new T(L)); });
     }
 
     static int inject(lua_State *L, T* obj) {
@@ -137,7 +163,7 @@ template<class T> class Luna {
       T** obj = static_cast<T**>(luaL_checkudata(L, -1, T::className));
       lua_remove(L, -1); // remove the userdata from the stack
 
-      return ((*obj)->*(T::Register[i].mfunc))(L); // execute the thunk
+      return callGuarded(L, [&] { return ((*obj)->*(T::Register[i].mfunc))(L); });
     }
 
     static int gc_obj(lua_State *L) {

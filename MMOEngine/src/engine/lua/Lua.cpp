@@ -11,6 +11,12 @@
 
 namespace LuaNamespace {
 	static Logger logger("Lua", Lua::INFO);
+
+	static int guardedFunction(lua_State* L) {
+		lua_CFunction function = reinterpret_cast<lua_CFunction>(lua_touserdata(L, lua_upvalueindex(1)));
+
+		return callGuarded(L, [&] { return function(L); });
+	}
 }
 
 using namespace LuaNamespace;
@@ -51,7 +57,9 @@ void Lua::deinit() {
 }
 
 void Lua::registerFunction(const char* name, int(*functionPointer)(lua_State*)) {
-	lua_register(L, name, functionPointer);
+	lua_pushlightuserdata(L, reinterpret_cast<void*>(functionPointer));
+	lua_pushcclosure(L, guardedFunction, 1);
+	lua_setglobal(L, name);
 }
 
 bool Lua::runFile(const String& filename) {
