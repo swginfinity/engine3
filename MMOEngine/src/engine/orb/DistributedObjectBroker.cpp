@@ -53,8 +53,10 @@ DistributedObjectBroker* DistributedObjectBroker::initialize(const String& addr,
 	inst->port = port;
 
 	try {
-		if (addr.isEmpty())
-			inst->start(port);
+		if (addr.isEmpty()) {
+			// The broker protocol has no authentication, so only this host may connect.
+			inst->start(port, 10, "127.0.0.1");
+		}
 	} catch (const Exception& e) {
 		inst->address = "127.0.0.1";
 	}

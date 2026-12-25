@@ -14,13 +14,13 @@ StreamServiceThread::StreamServiceThread(const String& s) : ServiceMessageHandle
 StreamServiceThread::~StreamServiceThread() {
 }
 
-void StreamServiceThread::start(int p, int mconn) {
+void StreamServiceThread::start(int p, int mconn, const String& bindHost) {
 	port = p;
 
 	clients = new ServiceClientMap(mconn); 
 			
 	try {
-		SocketAddress addr(port); 
+		SocketAddress addr = bindHost.isEmpty() ? SocketAddress(port) : SocketAddress(bindHost, port);
 		socket = new TCPServerSocket(&addr);
 			
 		socket->disableLingering();
@@ -41,6 +41,8 @@ void StreamServiceThread::start(int p, int mconn) {
 
 	StringBuffer msg;
 	msg << "started on port " << port;
+	if (!bindHost.isEmpty())
+		msg << " (" << bindHost << " only)";
 	info(msg);
 }
 

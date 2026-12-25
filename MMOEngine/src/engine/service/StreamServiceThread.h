@@ -17,7 +17,8 @@ namespace engine {
 		
 		virtual ~StreamServiceThread();
 		
-		void start(int p, int mconn = 10);
+		// bindHost: IPv4 address to listen on; empty = all interfaces.
+		void start(int p, int mconn = 10, const String& bindHost = "");
 		
 		virtual void stop();
 		
